@@ -1,0 +1,29 @@
+{
+  "name": "pi-subagent-tool",
+  "version": "1.0.0",
+  "description": "Pi Coding Agent Subagent 工具扩展 — 委派任务给隔离上下文的子代理 (single/parallel/chain)",
+  "type": "module",
+  "main": "index.ts",
+  "scripts": {
+    "test": "node test/smoke.test.cjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "pi",
+    "pi-coding-agent",
+    "extension",
+    "subagent",
+    "orchestration"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "@mariozechner/pi-coding-agent": "*",
+    "@mariozechner/pi-agent-core": "*",
+    "@mariozechner/pi-ai": "*",
+    "@mariozechner/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0"
+  }
+}
