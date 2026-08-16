@@ -1,8 +1,8 @@
 // pi-subagent-tool smoke 测试：模块加载 + 工具注册 + schema 结构
 // （不实际 spawn 子进程，避免在测试环境拉起真实 pi 进程）
-const { createJiti } = require('/root/.local/share/mise/installs/node/24.15.0/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/jiti');
+// 自动定位本机 pi 安装并构建 jiti alias（见 helpers.cjs）
 const path = require('path');
-const jiti = createJiti(__filename, {});
+const { jiti } = require('./helpers.cjs');
 const mod = jiti(path.join(__dirname, '..', 'index.ts'));
 const factory = mod.default;
 
@@ -45,6 +45,17 @@ assert(typeof agentsMod.discoverAgents === 'function', 'agents.ts 导出 discove
 
 // 常量约束（源码层面）
 const src = mod.default.toString();
+console.log('');
+
+// 兼容性断言：schema 与依赖结构
+const agentScopeSchema = props.agentScope;
+assert(agentScopeSchema && agentScopeSchema.enum && agentScopeSchema.enum.join(',') === 'user,project,both', 'agentScope 为 enum 形式（与 pi-ai StringEnum 一致）');
+assert(agentScopeSchema.enum.includes('both'), 'agentScope enum 含 both');
+const src2 = require('fs').readFileSync(path.join(__dirname, '..', 'index.ts'), 'utf8');
+assert(!/pi-agent-core/.test(src2), '不依赖 pi-agent-core');
+assert(!/@mariozechner\/pi-ai/.test(src2), '不依赖 pi-ai（StringEnum 已本地化）');
+assert(/@sinclair\/typebox/.test(src2), '使用 @sinclair/typebox 导入');
+
 console.log('');
 console.log(`结果: ${passed} 通过, ${failed} 失败`);
 process.exit(failed > 0 ? 1 : 0);

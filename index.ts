@@ -16,12 +16,10 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@mariozechner/pi-agent-core";
-import type { Message } from "@mariozechner/pi-ai";
-import { StringEnum } from "@mariozechner/pi-ai";
+import type { AgentToolResult } from "@mariozechner/pi-coding-agent";
 import { type ExtensionAPI, getMarkdownTheme, withFileMutationQueue } from "@mariozechner/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@mariozechner/pi-tui";
-import { Type } from "typebox";
+import { Type } from "@sinclair/typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.js";
 
 const MAX_PARALLEL_TASKS = 8;
@@ -248,9 +246,34 @@ interface UsageStats {
 	turns: number;
 }
 
+/**
+ * 子代理进程事件流中的消息结构（pi --mode json 输出）。
+ * 本地定义以兼容全部 pi 版本（pi-coding-agent 不导出 Message 类型）。
+ */
+interface Message {
+	role: string;
+	content:
+		| string
+		| Array<{ type: string; text?: string; name?: string; arguments?: unknown; [k: string]: unknown }>;
+	toolName?: string;
+	isError?: boolean;
+	status?: string;
+	usage?: {
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		cost?: { total?: number };
+		totalTokens?: number;
+	};
+	model?: string;
+	stopReason?: string;
+	errorMessage?: string;
+}
+
 interface SingleResult {
 	agent: string;
-	agentSource: AgentConfig["source"] | "unknown";
+	agentSource: AgentConfig["source"] | "unknown" | "background";
 	task: string;
 	exitCode: number;
 	messages: Message[];
@@ -273,8 +296,9 @@ function getFinalOutput(messages: Message[]): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
 		if (msg.role === "assistant") {
+			if (!Array.isArray(msg.content)) continue;
 			for (const part of msg.content) {
-				if (part.type === "text") return part.text;
+				if (part.type === "text") return part.text ?? "";
 			}
 		}
 	}
@@ -287,9 +311,11 @@ function getDisplayItems(messages: Message[]): DisplayItem[] {
 	const items: DisplayItem[] = [];
 	for (const msg of messages) {
 		if (msg.role === "assistant") {
+			if (!Array.isArray(msg.content)) continue;
 			for (const part of msg.content) {
-				if (part.type === "text") items.push({ type: "text", text: part.text });
-				else if (part.type === "toolCall") items.push({ type: "toolCall", name: part.name, args: part.arguments });
+				if (part.type === "text") items.push({ type: "text", text: part.text ?? "" });
+				else if (part.type === "toolCall")
+					items.push({ type: "toolCall", name: part.name ?? "", args: (part.arguments as Record<string, any>) ?? {} });
 			}
 		}
 	}
@@ -317,11 +343,12 @@ function readWorkHistory(id: string, detail: "timeline" | "full" = "timeline"): 
 				const msg = ev.message as Message;
 				fullMessages.push(msg);
 				if (msg.role === "assistant") {
+					if (!Array.isArray(msg.content)) continue;
 					for (const part of msg.content) {
 						if (part.type === "toolCall") {
 							const argsStr = JSON.stringify(part.arguments ?? {});
 							timeline.push({ type: "toolCall", name: part.name, args: argsStr.length > 200 ? argsStr.slice(0, 200) + "…" : argsStr });
-						} else if (part.type === "text" && part.text.trim()) {
+						} else if (part.type === "text" && part.text?.trim()) {
 							timeline.push({ type: "text", text: part.text.split("\n").slice(0, 3).join("\n") });
 						}
 					}
@@ -796,6 +823,22 @@ const InlineAgent = Type.Object({
 	thinking: Type.Optional(Type.String({ description: "Thinking level (off, minimal, low, medium, high, xhigh)" })),
 });
 
+/**
+ * String enum schema（本地实现，替代 pi-ai 的 StringEnum，保证 0.67 ~ 0.84 全版本可用）
+ * 与 pi-ai 的 typebox-helpers 实现一致：{ type: "string", enum: [...] }
+ */
+function StringEnum<T extends string[]>(
+	values: readonly [...T],
+	options?: { description?: string; default?: string },
+) {
+	return Type.Unsafe({
+		type: "string",
+		enum: values,
+		...(options?.description && { description: options.description }),
+		...(options?.default && { default: options.default }),
+	});
+}
+
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
 	description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
 	default: "user",
@@ -833,19 +876,17 @@ const SubagentParams = Type.Object({
 		Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
-	agents: Type.Optional(Type.Any(), {
-		description: [
+	agents: Type.Optional(Type.Any({ description: [
 			"Inline ephemeral agent definitions (free-form identities).",
 			"Array of { name, systemPrompt, tools?, model? } defining one-off agents,",
 			"usable in single/parallel/chain via their names.",
 			"A JSON string encoding the same array is also accepted.",
 			"Alternatively, embed systemPrompt/tools/model directly on each task item for one-shot identities.",
-		].join(" "),
-	}),
+		].join(" ") })),
 });
 
 export default function (pi: ExtensionAPI) {
-	pi.registerTool({
+	pi.registerTool<typeof SubagentParams, SubagentDetails>({
 		name: "subagent",
 		label: "Subagent",
 		description: [
@@ -866,7 +907,7 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			startCompletionWatcher();
-			const agentScope: AgentScope = params.agentScope ?? "user";
+			const agentScope: AgentScope = (params.agentScope as AgentScope | undefined) ?? "user";
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 
 			// Normalize inline agent definitions: accept array or JSON string (model output quirks)
@@ -1255,7 +1296,7 @@ export default function (pi: ExtensionAPI) {
 		},
 
 		renderCall(args, theme, _context) {
-			const scope: AgentScope = args.agentScope ?? "user";
+			const scope: AgentScope = (args.agentScope as AgentScope | undefined) ?? "user";
 			if (args.check) {
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +
